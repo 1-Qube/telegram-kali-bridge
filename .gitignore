@@ -1,0 +1,15 @@
+# Secrets & Telegram session files (NEVER commit)
+.env
+*.session
+*.session-journal
+
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime logs & local scratch
+bridge_history.log
+.superpowers/

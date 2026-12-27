@@ -43,3 +43,22 @@ def test_event_filter_only_incoming():
     new_ev, edit_ev = build_event_filters(bot_entity="DeepseekAgentAppBot")
     assert new_ev.incoming is True
     assert edit_ev.incoming is True
+
+
+@pytest.mark.asyncio
+async def test_async_prompt_cancels_cleanly_without_hanging():
+    import asyncio
+    import time
+    from bridge import async_prompt
+
+    def blocking_read() -> str:
+        time.sleep(10)
+        return "late"
+
+    task = asyncio.create_task(async_prompt("> ", _reader=blocking_read))
+    await asyncio.sleep(0.05)
+    start = time.monotonic()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert (time.monotonic() - start) < 0.5

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable, Literal
+import unicodedata
 
 from extractor import CodeBlock, compute_blocks_fingerprint, extract_code_blocks
 from runner import ExecutionResult, execute_script, format_telegram_reply
@@ -17,6 +18,37 @@ EditFn = Callable[[str, str], Awaitable[str]]
 ExecutorFn = Callable[..., Awaitable[ExecutionResult]]
 
 _MAX_TRACKED_MESSAGES = 500
+
+
+def sanitize_for_display(code: str) -> tuple[str, bool]:
+    """Escape terminal control and Unicode BiDi/format characters for safe display.
+
+    Returns `(safe_display_text, had_hidden_controls)`. Keeps `\n` and `\t` intact.
+    """
+    parts: list[str] = []
+    had_controls = False
+
+    for ch in code:
+        if ch in ("\n", "\t"):
+            parts.append(ch)
+            continue
+        codepoint = ord(ch)
+        if (
+            codepoint < 0x20
+            or 0x7F <= codepoint <= 0x9F
+            or unicodedata.category(ch) == "Cf"
+        ):
+            had_controls = True
+            if codepoint <= 0xFF:
+                parts.append(f"\\x{codepoint:02x}")
+            elif codepoint <= 0xFFFF:
+                parts.append(f"\\u{codepoint:04x}")
+            else:
+                parts.append(f"\\U{codepoint:08x}")
+        else:
+            parts.append(ch)
+
+    return "".join(parts), had_controls
 
 
 @dataclass(frozen=True)
@@ -57,6 +89,7 @@ class BridgeController:
         self.output_cb = output_cb
 
         self._debounce_tasks: dict[int, asyncio.Task[None]] = {}
+        self._active_tasks: set[asyncio.Task[None]] = set()
         self._handled_fingerprints: dict[int, str] = {}
         self._process_lock = asyncio.Lock()
 
@@ -71,11 +104,13 @@ class BridgeController:
 
         task = asyncio.create_task(self._debounced_process(msg))
         self._debounce_tasks[msg.message_id] = task
+        self._active_tasks.add(task)
+        task.add_done_callback(self._active_tasks.discard)
 
     async def wait_idle(self) -> None:
         """Wait until all pending debounces and in-flight approvals finish."""
         while True:
-            pending = [t for t in self._debounce_tasks.values() if not t.done()]
+            pending = [t for t in self._active_tasks if not t.done()]
             if not pending:
                 break
             await asyncio.gather(*pending, return_exceptions=True)
@@ -83,12 +118,11 @@ class BridgeController:
             pass
 
     async def shutdown(self) -> None:
-        """Cancel all pending debounce timers cleanly."""
-        tasks = list(self._debounce_tasks.values())
+        """Cancel all pending debounce timers and any in-flight execution cleanly."""
         self._debounce_tasks.clear()
+        tasks = [t for t in self._active_tasks if not t.done()]
         for task in tasks:
-            if not task.done():
-                task.cancel()
+            task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -103,7 +137,14 @@ class BridgeController:
                 del self._debounce_tasks[msg.message_id]
 
         async with self._process_lock:
-            await self._process_message(msg)
+            try:
+                await self._process_message(msg)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.output_cb(
+                    f"\n[ERROR] Unexpected error handling msg #{msg.message_id}: {exc}"
+                )
 
     def _record_fingerprint(self, message_id: int, fingerprint: str) -> None:
         if message_id in self._handled_fingerprints:
@@ -154,11 +195,19 @@ class BridgeController:
                 if block.language and runner != "unknown"
                 else ("unlabeled — pick runner" if runner == "unknown" else runner)
             )
+            safe_display, has_controls = sanitize_for_display(code)
+            warning_line = (
+                "[WARNING] Script contains hidden terminal/control characters "
+                "(escaped below for safe review)!\n"
+                if has_controls
+                else ""
+            )
             self.output_cb(
                 f"\n{'=' * 60}\n"
                 f"Script {index}/{total} (msg #{message_id}) | Runner: {label}\n"
+                f"{warning_line}"
                 f"{'-' * 60}\n"
-                f"{code}\n"
+                f"{safe_display}\n"
                 f"{'=' * 60}"
             )
 
@@ -173,7 +222,10 @@ class BridgeController:
                 if choice == "p":
                     return "python3", code, None
                 if choice == "e":
-                    code = await self.edit_fn(code, "bash")
+                    try:
+                        code = await self.edit_fn(code, "bash")
+                    except Exception as exc:
+                        self.output_cb(f"[ERROR] Failed to edit script: {exc}")
                     continue
                 if choice == "r":
                     reply = (await self.prompt_fn("Custom reply to send > ")).strip()
@@ -190,7 +242,10 @@ class BridgeController:
                 if choice == "y":
                     return runner, code, None
                 if choice == "e":
-                    code = await self.edit_fn(code, runner)
+                    try:
+                        code = await self.edit_fn(code, runner)
+                    except Exception as exc:
+                        self.output_cb(f"[ERROR] Failed to edit script: {exc}")
                     continue
                 if choice == "r":
                     reply = (await self.prompt_fn("Custom reply to send > ")).strip()
@@ -221,26 +276,44 @@ class BridgeController:
             if chosen_runner is None:
                 continue
 
-            self.output_cb(f"\n>>> Running with {chosen_runner} (timeout {self.timeout_sec:.0f}s)...")
-            result = await self.executor(
-                final_code,
-                chosen_runner,
-                self.workdir,
-                self.timeout_sec,
-                stream_cb=self._stream_chunk,
+            self.output_cb(
+                f"\n>>> Running with {chosen_runner} (timeout {self.timeout_sec:.0f}s)..."
             )
+            try:
+                result = await self.executor(
+                    final_code,
+                    chosen_runner,
+                    self.workdir,
+                    self.timeout_sec,
+                    stream_cb=self._stream_chunk,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.output_cb(f"\n[ERROR] Failed to execute script: {exc}")
+                continue
+
             status = "TIMEOUT" if result.timed_out else f"exit {result.exit_code}"
             self.output_cb(f"\n<<< Finished ({status}, {result.duration_sec:.1f}s)")
             results.append(result)
-            self._append_history(msg.message_id, result)
+            try:
+                self._append_history(msg.message_id, result)
+            except OSError as exc:
+                self.output_cb(f"[WARNING] Failed to write history log: {exc}")
 
         if results:
             reply_text = format_telegram_reply(
                 results, max_output_chars=self.max_output_chars
             )
-            await self.send_reply(reply_text)
-            self.output_cb(">>> Sent terminal output back to bot.")
+            try:
+                await self.send_reply(reply_text)
+                self.output_cb(">>> Sent terminal output back to bot.")
+            except Exception as exc:
+                self.output_cb(f"[ERROR] Failed to send terminal output to bot: {exc}")
 
         for custom in custom_replies:
-            await self.send_reply(custom)
-            self.output_cb(">>> Sent custom reply to bot.")
+            try:
+                await self.send_reply(custom)
+                self.output_cb(">>> Sent custom reply to bot.")
+            except Exception as exc:
+                self.output_cb(f"[ERROR] Failed to send custom reply to bot: {exc}")

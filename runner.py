@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+from collections import deque
 import os
 import signal
 import sys
@@ -14,7 +15,8 @@ from pathlib import Path
 from typing import Callable, Literal, Sequence
 
 TELEGRAM_MAX_LEN = 4096
-_MAX_BUFFER_CHARS = 262_144
+_HEAD_BUFFER_CHARS = 96_000
+_TAIL_BUFFER_CHARS = 160_000
 
 
 @dataclass(frozen=True)
@@ -36,7 +38,6 @@ def truncate_output(output: str, max_chars: int = 3500) -> str:
     if len(output) <= max_chars:
         return output
 
-    # Estimate marker size, then refine with the exact dropped count.
     dropped = len(output) - max_chars
     marker = f"\n... [truncated {dropped} chars] ...\n"
     if len(marker) >= max_chars:
@@ -48,7 +49,6 @@ def truncate_output(output: str, max_chars: int = 3500) -> str:
     dropped = len(output) - (head_len + tail_len)
     marker = f"\n... [truncated {dropped} chars] ...\n"
 
-    # Re-adjust if the dropped digit count grew by 1-2 chars.
     while head_len + len(marker) + tail_len > max_chars and (head_len > 0 or tail_len > 0):
         if tail_len > head_len:
             tail_len -= 1
@@ -89,7 +89,6 @@ def format_telegram_reply(
         for i, res in enumerate(results)
     ]
 
-    # Calculate exact fixed chrome size so combined text never exceeds TELEGRAM_MAX_LEN.
     title = "[Kali Terminal Output]"
     # Each section joined by "\n\n" adds: "\n\n" (2) + header + "\n```\n" (5) + body + "\n```" (4).
     fixed_len = len(title) + sum(len(h) + 11 for h in headers)
@@ -113,18 +112,81 @@ def format_telegram_reply(
 
 
 def _terminate_process(proc: asyncio.subprocess.Process) -> None:
-    if proc.returncode is not None:
-        return
+    """Kill the subprocess and, on POSIX, its entire process group (even if leader exited)."""
     if os.name == "posix":
+        # With start_new_session=True, pgid == proc.pid stays reserved while any
+        # grandchild remains alive, so killpg safely terminates lingering children
+        # even if the leader already exited and set proc.returncode.
         try:
             os.killpg(proc.pid, signal.SIGKILL)
             return
-        except (ProcessLookupError, PermissionError, OSError):
+        except ProcessLookupError:
+            return
+        except (PermissionError, OSError):
             pass
-    try:
-        proc.kill()
-    except ProcessLookupError:
-        pass
+
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+
+class _HeadTailBuffer:
+    """Bounded character buffer that preserves both head and rolling tail."""
+
+    def __init__(
+        self,
+        head_limit: int = _HEAD_BUFFER_CHARS,
+        tail_limit: int = _TAIL_BUFFER_CHARS,
+    ) -> None:
+        self._head_limit = head_limit
+        self._tail_limit = tail_limit
+        self._head: list[str] = []
+        self._head_len = 0
+        self._tail: deque[str] = deque()
+        self._tail_len = 0
+        self.dropped_chars = 0
+
+    def append(self, text: str) -> None:
+        if not text:
+            return
+
+        if self._head_len < self._head_limit:
+            room = self._head_limit - self._head_len
+            if len(text) <= room:
+                self._head.append(text)
+                self._head_len += len(text)
+                return
+            self._head.append(text[:room])
+            self._head_len += room
+            text = text[room:]
+
+        self._tail.append(text)
+        self._tail_len += len(text)
+
+        while self._tail_len > self._tail_limit:
+            excess = self._tail_len - self._tail_limit
+            oldest = self._tail[0]
+            if len(oldest) <= excess:
+                self._tail.popleft()
+                self._tail_len -= len(oldest)
+                self.dropped_chars += len(oldest)
+            else:
+                self._tail[0] = oldest[excess:]
+                self._tail_len -= excess
+                self.dropped_chars += excess
+
+    def getvalue(self) -> str:
+        head_text = "".join(self._head)
+        tail_text = "".join(self._tail)
+        if self.dropped_chars > 0:
+            return (
+                f"{head_text}"
+                f"\n... [output buffer truncated {self.dropped_chars} chars] ...\n"
+                f"{tail_text}"
+            )
+        return head_text + tail_text
 
 
 async def execute_script(
@@ -147,28 +209,18 @@ async def execute_script(
         raise ValueError(f"Unsupported runner: {runner!r}")
 
     tmp_path: str | None = None
+    proc: asyncio.subprocess.Process | None = None
+    drain_task: asyncio.Task[None] | None = None
     start = time.monotonic()
-    chunks: list[str] = []
-    captured_len = 0
-    overflowed = False
+    deadline = start + timeout_sec
+    buffer = _HeadTailBuffer()
 
     def _record(text: str) -> None:
-        nonlocal captured_len, overflowed
         if not text:
             return
         if stream_cb is not None:
             stream_cb(text)
-        if captured_len < _MAX_BUFFER_CHARS:
-            remaining = _MAX_BUFFER_CHARS - captured_len
-            if len(text) <= remaining:
-                chunks.append(text)
-                captured_len += len(text)
-            else:
-                chunks.append(text[:remaining])
-                captured_len += remaining
-                overflowed = True
-        else:
-            overflowed = True
+        buffer.append(text)
 
     try:
         with tempfile.NamedTemporaryFile(
@@ -186,6 +238,7 @@ async def execute_script(
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             tmp_path,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             cwd=str(workdir),
@@ -195,7 +248,7 @@ async def execute_script(
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
         async def _drain_stdout() -> None:
-            assert proc.stdout is not None
+            assert proc is not None and proc.stdout is not None
             while True:
                 data = await proc.stdout.read(4096)
                 if not data:
@@ -205,40 +258,64 @@ async def execute_script(
 
         drain_task = asyncio.create_task(_drain_stdout())
         timed_out = False
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(drain_task, proc.wait()),
-                timeout=timeout_sec,
-            )
-        except asyncio.TimeoutError:
+
+        # Wait on stdout drain first (without auto-cancelling drain_task on timeout)
+        # so buffered output can still be drained right after process-group termination.
+        done, _ = await asyncio.wait({drain_task}, timeout=timeout_sec)
+        if drain_task not in done:
             timed_out = True
+        else:
+            # Propagate any unexpected exception from the drain task.
+            drain_task.result()
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                timed_out = True
+
+        if timed_out:
             _terminate_process(proc)
+            if not drain_task.done():
+                try:
+                    await asyncio.wait_for(drain_task, timeout=1.0)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    drain_task.cancel()
+                    try:
+                        await drain_task
+                    except asyncio.CancelledError:
+                        pass
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except asyncio.TimeoutError:
                 pass
-            try:
-                await asyncio.wait_for(drain_task, timeout=1.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                drain_task.cancel()
-                try:
-                    await drain_task
-                except asyncio.CancelledError:
-                    pass
-
-        output = "".join(chunks)
-        if overflowed:
-            output += "\n... [output buffer capped at 256 KiB] ...\n"
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                transport.close()
 
         duration = time.monotonic() - start
         return ExecutionResult(
             runner=runner,
             code=code,
             exit_code=None if timed_out else proc.returncode,
-            output=output,
+            output=buffer.getvalue(),
             duration_sec=duration,
             timed_out=timed_out,
         )
+    except BaseException:
+        if proc is not None:
+            _terminate_process(proc)
+        if drain_task is not None and not drain_task.done():
+            drain_task.cancel()
+            try:
+                await drain_task
+            except BaseException:
+                pass
+        if proc is not None and proc.returncode is None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except BaseException:
+                pass
+        raise
     finally:
         if tmp_path is not None:
             try:

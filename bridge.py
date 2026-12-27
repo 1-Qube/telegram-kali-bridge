@@ -10,9 +10,10 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from dotenv import load_dotenv
 from telethon import TelegramClient, events
@@ -205,11 +206,73 @@ def edit_in_editor(code: str, runner: str) -> str:
                 pass
 
 
-def _safe_input(prompt: str) -> str:
-    try:
-        return input(prompt)
-    except EOFError:
-        return "n"
+def _readline_stdin() -> str:
+    line = sys.stdin.readline()
+    return line.rstrip("\r\n") if line else ""
+
+
+async def async_prompt(
+    prompt: str,
+    *,
+    _reader: Callable[[], str] | None = None,
+) -> str:
+    """Read a line from stdin in a Ctrl+C / cancellation-safe manner.
+
+    Uses `loop.add_reader` on POSIX (no threads, immediate cancellation on Ctrl+C)
+    and falls back to a daemon thread on Windows/non-selectable streams so
+    `asyncio.run`'s default executor never blocks on shutdown.
+    """
+    if prompt:
+        sys.stdout.write(prompt)
+        sys.stdout.flush()
+
+    loop = asyncio.get_running_loop()
+
+    if _reader is None and os.name == "posix":
+        try:
+            fd = sys.stdin.fileno()
+        except (AttributeError, OSError, ValueError):
+            fd = None
+
+        if fd is not None:
+            fut: asyncio.Future[str] = loop.create_future()
+
+            def _on_readable() -> None:
+                if fut.done():
+                    return
+                try:
+                    fut.set_result(_readline_stdin())
+                except Exception as exc:
+                    fut.set_exception(exc)
+
+            try:
+                loop.add_reader(fd, _on_readable)
+            except (NotImplementedError, OSError, ValueError):
+                pass
+            else:
+                try:
+                    return await fut
+                finally:
+                    loop.remove_reader(fd)
+
+    reader = _reader or _readline_stdin
+    fut = loop.create_future()
+
+    def _worker() -> None:
+        try:
+            value = reader()
+        except EOFError:
+            value = ""
+        except Exception as exc:
+            if not fut.done():
+                loop.call_soon_threadsafe(fut.set_exception, exc)
+            return
+        if not fut.done():
+            loop.call_soon_threadsafe(fut.set_result, value)
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    return await fut
 
 
 async def run_bridge(config: BridgeConfig) -> None:
@@ -224,16 +287,13 @@ async def run_bridge(config: BridgeConfig) -> None:
         async def send_reply(text: str) -> None:
             await client.send_message(bot_entity, text)
 
-        async def prompt_fn(prompt: str) -> str:
-            return await asyncio.to_thread(_safe_input, prompt)
-
         async def edit_fn(code: str, runner: str) -> str:
             return await asyncio.to_thread(edit_in_editor, code, runner)
 
         controller = BridgeController(
             workdir=config.workdir,
             send_reply=send_reply,
-            prompt_fn=prompt_fn,
+            prompt_fn=async_prompt,
             edit_fn=edit_fn,
             debounce_sec=config.debounce_sec,
             timeout_sec=config.timeout_sec,

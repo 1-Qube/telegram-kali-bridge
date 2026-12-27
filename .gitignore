@@ -13,3 +13,4 @@ __pycache__/
 # Runtime logs & local scratch
 bridge_history.log
 .superpowers/
+uv.lock
